@@ -13,7 +13,7 @@ namespace {
 /// Least waves a SIMD: three 8-wave blocks a WGP on gfx1151's 1,536 registers
 /// (at most 240 a wave), two on gfx1150's 1,024. Without the limit clang takes
 /// all 256, and one block fewer fits.
-#ifdef __gfx1150__
+#if defined(__gfx1150__) || defined(__gfx1103__)
 constexpr unsigned kRegWWaves = 4;
 #else
 constexpr unsigned kRegWWaves = 6;

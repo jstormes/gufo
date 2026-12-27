@@ -1,5 +1,21 @@
 # Gufo: The ***Open Source*** AMD Ryzen AI engine
 
+> [!IMPORTANT]
+> **This branch is for the AMD Radeon 780M (`gfx1103`, RDNA 3).** It is an
+> unofficial fork of [gufo-org/gufo](https://github.com/gufo-org/gufo), which
+> supports only RDNA 3.5 (`gfx1150` and `gfx1151`). For those GPUs, use upstream.
+>
+> - **Tested:** Qwen4 35B-A3B only (Q4_K_M and Q8_0, with the DFlash2 and MTP
+>   drafters), on a Ryzen 9 7940HS with 64 GB, Linux and ROCm 10.1.0. Other
+>   models are untested.
+> - **Build:** the `release` preset plus `-DCMAKE_HIP_ARCHITECTURES=gfx1103
+>   -DGUFO_EXTENSIONS=qwen4_35b_a3b -DCMAKE_HIP_FLAGS="-mllvm -amdgpu-enable-vopd=0"`.
+> - **Known:** `gufo diagnose` still reports this GPU as unsupported; the server
+>   runs anyway.
+> - Please don't report problems with this branch to the upstream project.
+>
+> The rest of this README is upstream's and describes RDNA 3.5 machines.
+
 <p align="center">
   <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
 </p>

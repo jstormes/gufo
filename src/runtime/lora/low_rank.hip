@@ -300,7 +300,7 @@ constexpr unsigned kTileAhead = 2;
 // 1,024 VGPRs per SIMD against gfx1151's 1,536, so it takes half as many to
 // stay under 128 registers in a 1,024-thread block without spilling. For the
 // same reason it issues one shrink step at a time above rank 64.
-#if defined(__gfx1150__)
+#if defined(__gfx1150__) || defined(__gfx1103__)
 constexpr unsigned kTileOutputs = 32;
 constexpr unsigned kTileAheadPasses = 1;
 #else
