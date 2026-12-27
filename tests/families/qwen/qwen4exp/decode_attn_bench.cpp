@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "tests/families/qwen/qwen4exp/kv_test_codec.hpp"
 
 namespace {
 
@@ -109,8 +110,10 @@ int main(int argc, char** argv) try {
       }
     }
     float* d_q = Upload(qh);
-    __half* d_k = Upload(kh);
-    __half* d_v = Upload(vh);
+    gufo::test::RoundToKv(kh);
+    auto* d_k = Upload(gufo::test::EncodeKv(kh));
+    gufo::test::RoundToKv(vh);
+    auto* d_v = Upload(gufo::test::EncodeKv(vh));
     std::uint32_t* d_mask = Upload(mask);
     std::uint32_t* d_pos = Upload(std::vector<std::uint32_t>{depth});
     float* d_out = Upload(std::vector<float>(qh.size()));

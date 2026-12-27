@@ -10,6 +10,9 @@
 >   models are untested.
 > - **Build:** the `release` preset plus `-DCMAKE_HIP_ARCHITECTURES=gfx1103
 >   -DGUFO_EXTENSIONS=qwen4_35b_a3b -DCMAKE_HIP_FLAGS="-mllvm -amdgpu-enable-vopd=0"`.
+> - **Experimental:** `-DGUFO_QWEN4_KV_Q8=ON` stores the Qwen4 attention cache as
+>   8-bit blocks instead of F16, about 47% smaller. Off by default. It refuses
+>   contexts that need dynamic YaRN.
 > - **Known:** `gufo diagnose` still reports this GPU as unsupported; the server
 >   runs anyway.
 > - Please don't report problems with this branch to the upstream project.

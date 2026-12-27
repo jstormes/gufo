@@ -359,7 +359,8 @@ public:
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
         .model_id = model_->ModelName(),
-        .state_abi = std::string(model_->traits().state_abi()),
+        .state_abi = std::string(model_->traits().state_abi()) +
+                     (kKvQ8 ? "+kvq8" : ""),
         .max_context = max_context_,
         .capabilities =
             TextRunnerCapabilities{

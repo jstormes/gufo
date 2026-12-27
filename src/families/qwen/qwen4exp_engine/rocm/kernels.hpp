@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/families/qwen/hip_common/rope.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -23,6 +24,22 @@
 /// launch is asynchronous on `stream`. Weights referenced here are device
 /// pointers in their GGUF encoding.
 namespace gufo::models::qwen4exp::rocm {
+
+/// What K/V cache pointers address: F16 values, or the bytes of 8-bit heads
+/// (kv_format.hpp).
+#ifdef GUFO_QWEN4_KV_Q8
+using KvElem = std::uint8_t;
+#else
+using KvElem = __half;
+#endif
+/// The F16 view of a cache, for the dynamic YaRN paths, which kKvQ8 refuses.
+inline __half* KvHalves(KvElem* cache) noexcept {
+  return reinterpret_cast<__half*>(cache);
+}
+/// KvElem that `values` cached values take.
+constexpr std::size_t KvElems(std::size_t values) noexcept {
+  return KvBytes(values) / sizeof(KvElem);
+}
 
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
@@ -332,7 +349,7 @@ enum class DenseWeights { kQ8_0, kF16, kC12 };
 /// With yarn enabled, applies YaRN with its constants (see rope_scaling.hpp).
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
-                      float* gate, __half* keys, __half* values,
+                      float* gate, KvElem* keys, KvElem* values,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
@@ -342,7 +359,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
-                      __half* keys, __half* values, std::uint32_t n_tokens,
+                      KvElem* keys, KvElem* values, std::uint32_t n_tokens,
                       const std::uint32_t* position, float theta, float eps,
                       std::uint32_t heads, std::uint32_t hidden,
                       hipStream_t stream,
@@ -757,7 +774,7 @@ struct RawIndexerKeys {
 /// With yarn enabled, applies YaRN with its constants (see rope_scaling.hpp).
 bool PrepareAttention(const float* packed, std::uint32_t stride,
                       const float* q_gamma, const float* k_gamma, float* q,
-                      float* gate, __half* k_cache, __half* v_cache,
+                      float* gate, KvElem* k_cache, KvElem* v_cache,
                       std::uint32_t n_tokens, std::uint32_t heads,
                       std::uint32_t kv_heads, std::uint32_t d,
                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
@@ -779,7 +796,7 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
 
 /// Stores f32 rows into the f16 cache at positions start_pos + t:
 /// cache[(start_pos + t)][row_dim].
-void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+void StoreKv(const float* src, KvElem* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
              hipStream_t stream);
 /// Stores raw indexer rows in a power-of-two ring of `capacity` rows.
@@ -899,7 +916,7 @@ void SelectBlocksDeep(const float* q, const __half* blocks, std::uint32_t* mask,
 /// Rows seeing at most `dense_extent` keys ignore the mask and sweep densely,
 /// as they do without one; pass the token budget so a row's arithmetic does
 /// not depend on whether its batch crosses the budget.
-void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+void Attention(const float* q, const KvElem* k_cache, const KvElem* v_cache,
                const std::uint32_t* mask, std::uint32_t mask_words, float* out,
                float* partials, std::uint32_t splits, std::uint32_t n_tokens,
                const std::uint32_t* start_pos, std::uint32_t heads,
@@ -920,8 +937,8 @@ struct AttentionBatchRow {
 /// A session's caches for one attention layer and the indexer blocks its
 /// rows complete (PoolIndexerBlocks' first_block, n_tokens and grid bound).
 struct AttentionBatchSession {
-  __half* k_cache;
-  __half* v_cache;
+  KvElem* k_cache;
+  KvElem* v_cache;
   float* ring;
   __half* blocks;
   const std::uint32_t* start_pos;
@@ -1008,7 +1025,7 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
 /// pass ends and checkpoints to TextRunnerCapabilities::prefill_alignment
 /// (asserted in TextRunnerPool::Request::Prefill).
 bool WmmaCausalAttention(const float* q, const float* gate,
-                         const __half* k_cache, const __half* v_cache,
+                         const KvElem* k_cache, const KvElem* v_cache,
                          const std::uint32_t* mask, std::uint32_t mask_words,
                          float* out, std::uint32_t n_tokens,
                          std::uint32_t start_pos, std::uint32_t heads,

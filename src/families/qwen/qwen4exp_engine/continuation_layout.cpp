@@ -1,3 +1,4 @@
+#include "src/families/qwen/qwen4exp_engine/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_layout.hpp"
 
 #include <algorithm>
@@ -67,8 +68,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       add(ContinuationPart::kRecurrent, 0,
           value_heads * c.ssm_head_dim * c.ssm_head_dim * sizeof(float), layer);
     } else {
-      add(ContinuationPart::kKey, kv_dim * 2, 0, layer);
-      add(ContinuationPart::kValue, kv_dim * 2, 0, layer);
+      add(ContinuationPart::kKey, KvBytes(kv_dim), 0, layer);
+      add(ContinuationPart::kValue, KvBytes(kv_dim), 0, layer);
       add(ContinuationPart::kPooledKeys, std::size_t{c.indexer_head_dim} * 2, 0,
           layer);
       add(ContinuationPart::kRawKeys, 0,
@@ -80,8 +81,8 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
     add(ContinuationPart::kPleHistory, 0,
         std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float));
   if (mtp) {
-    add(ContinuationPart::kDraftKey, std::size_t{c.AttentionKvDim()} * 2, 0);
-    add(ContinuationPart::kDraftValue, std::size_t{c.AttentionKvDim()} * 2, 0);
+    add(ContinuationPart::kDraftKey, KvBytes(c.AttentionKvDim()), 0);
+    add(ContinuationPart::kDraftValue, KvBytes(c.AttentionKvDim()), 0);
     add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
         0);
     add(ContinuationPart::kDraftRawKeys, 0,

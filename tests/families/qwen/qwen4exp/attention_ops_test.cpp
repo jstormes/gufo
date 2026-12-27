@@ -23,6 +23,7 @@
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "tests/families/qwen/qwen4exp/kv_test_codec.hpp"
 #include "tests/families/qwen/qwen4exp/qwen4exp_test_ops.hpp"
 #include "tests/support/parallel_for.hpp"
 
@@ -133,8 +134,10 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
   HipBuffer<float> q_ref(count), gate_ref(count), q_out(count), gate_out(count);
   HipBuffer<float> k(static_cast<std::size_t>(n) * kKvWidth);
   HipBuffer<float> v(static_cast<std::size_t>(n) * kKvWidth);
-  HipBuffer<__half> k_ref(cache_rows * kKvWidth), v_ref(cache_rows * kKvWidth);
-  HipBuffer<__half> k_out(cache_rows * kKvWidth), v_out(cache_rows * kKvWidth);
+  HipBuffer<q::KvElem> k_ref(q::KvElems(cache_rows * kKvWidth)),
+      v_ref(q::KvElems(cache_rows * kKvWidth));
+  HipBuffer<q::KvElem> k_out(q::KvElems(cache_rows * kKvWidth)),
+      v_out(q::KvElems(cache_rows * kKvWidth));
   HipBuffer<std::uint32_t> pos(1);
   Upload(&packed, MakeValues(static_cast<std::size_t>(n) * stride, 17, 4.0F));
   auto qg = MakeValues(kDim, 37, 0.5F);
@@ -258,12 +261,32 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
            replay);
     // Include the neighboring cache rows and replay at a new device position.
     const std::size_t first = start == 0 ? 0 : start - 1;
-    const std::size_t window = (cache_rows - first) * kKvWidth;
-    same(k_ref.get() + first * kKvWidth, k_out.get() + first * kKvWidth, window,
+    const std::size_t window = q::KvElems((cache_rows - first) * kKvWidth);
+    same(k_ref.get() + q::KvElems(first * kKvWidth), k_out.get() + q::KvElems(first * kKvWidth), window,
          "key cache", replay);
-    same(v_ref.get() + first * kKvWidth, v_out.get() + first * kKvWidth, window,
+    same(v_ref.get() + q::KvElems(first * kKvWidth), v_out.get() + q::KvElems(first * kKvWidth), window,
          "value cache", replay);
   }
+#ifdef GUFO_QWEN4_KV_Q8
+  // Every stored code is within half a step of its value (plus rounding).
+  const auto stored = [&](HipBuffer<float>* values, HipBuffer<q::KvElem>* cache) {
+    const auto want = Download(values, std::size_t(n) * kKvWidth);
+    const auto got = Download(cache, q::KvElems(cache_rows * kKvWidth));
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      const std::size_t at = std::size_t(start + 1) * kKvWidth + i;
+      const auto* head = got.data() + q::KvElems(at / kDim * kDim);
+      __half scale;
+      std::memcpy(&scale, head + kDim + at % kDim / 32 * 2, sizeof(scale));
+      const float step = __half2float(scale);
+      const float value =
+          static_cast<float>(static_cast<std::int8_t>(head[at % kDim])) * step;
+      if (!(std::fabs(value - want[i]) <= 0.56F * step + 1e-7F))
+        throw std::runtime_error("an 8-bit cached value is off by over half a step");
+    }
+  };
+  stored(&k, &k_ref);
+  stored(&v, &v_ref);
+#endif
   if (n >= 32) {
     // Each small prefill piece must match the full preparation, including
     // normalization rounding and absolute rotary positions.
@@ -281,9 +304,9 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
       CheckHip(hipDeviceSynchronize(), "short prefill preparation");
       same(q_ref.get(), q_out.get(), count, "prefill queries", chunk);
       same(gate_ref.get(), gate_out.get(), count, "prefill gates", chunk);
-      same(k_ref.get(), k_out.get(), cache_rows * kKvWidth, "prefill keys",
+      same(k_ref.get(), k_out.get(), q::KvElems(cache_rows * kKvWidth), "prefill keys",
            chunk);
-      same(v_ref.get(), v_out.get(), cache_rows * kKvWidth, "prefill values",
+      same(v_ref.get(), v_out.get(), q::KvElems(cache_rows * kKvWidth), "prefill values",
            chunk);
     }
   }
@@ -402,6 +425,10 @@ void CheckYarnPhase(float factor, std::uint32_t position) {
 // hop runs out of place, as a cache capture does.
 void CheckRerotation(const std::vector<float>& path, std::uint32_t rows,
                      std::uint32_t first = 0) {
+#ifdef GUFO_QWEN4_KV_Q8
+  // 8-bit caches refuse dynamic YaRN.
+  (void)path, (void)rows, (void)first;
+#else
   const auto rope_for = [](float factor) {
     return factor == 1.0F ? qfn::YarnRope{} : Yarn(factor);
   };
@@ -468,6 +495,7 @@ void CheckRerotation(const std::vector<float>& path, std::uint32_t rows,
   std::cout << "dynamic YaRN re-rotation " << path.front() << " -> "
             << path.back() << " in " << path.size() - 1 << " hops over " << rows
             << " positions: within " << worst << " F16 ulp of each pair\n";
+#endif
 }
 
 // mRoPE: pair i reads T, H or W exactly as qwen::vision::RopePosition does.
@@ -634,6 +662,8 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
     kh[i] = __float2half(kf[i]);
     vh[i] = __float2half(vf[i]);
   });
+  gufo::test::RoundToKv(kh);
+  gufo::test::RoundToKv(vh);
   std::vector<std::uint32_t> mask(static_cast<std::size_t>(n_tokens) *
                                   mask_words);
   std::uint32_t state = seed ^ 0x77777777U;
@@ -680,16 +710,16 @@ double Compare(std::uint32_t n_tokens, std::uint32_t start_pos, bool masked,
 
   HipBuffer<float> d_q(q_count);
   HipBuffer<float> d_gate(q_count);
-  HipBuffer<__half> d_k(kv_count);
-  HipBuffer<__half> d_v(kv_count);
+  HipBuffer<q::KvElem> d_k(q::KvElems(kv_count));
+  HipBuffer<q::KvElem> d_v(q::KvElems(kv_count));
   HipBuffer<std::uint32_t> d_mask(mask.size());
   HipBuffer<std::uint32_t> d_pos(1);
   HipBuffer<float> d_ref(q_count);
   HipBuffer<float> d_wmma(q_count);
   Upload(&d_q, qv);
   Upload(&d_gate, gate);
-  Upload(&d_k, kh);
-  Upload(&d_v, vh);
+  Upload(&d_k, gufo::test::EncodeKv(kh));
+  Upload(&d_v, gufo::test::EncodeKv(vh));
   Upload(&d_mask, mask);
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
   const std::uint32_t* mask_ptr = masked ? d_mask.get() : nullptr;
@@ -850,6 +880,8 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
       vh[i] = __float2half(vf[i]);
     });
   }
+  gufo::test::RoundToKv(kh);
+  gufo::test::RoundToKv(vh);
   std::vector<std::uint32_t> mask(static_cast<std::size_t>(n_tokens) *
                                   mask_words);
   std::vector<std::uint32_t> blocks;
@@ -881,15 +913,15 @@ void CheckStructured(const char* name, std::uint32_t n_tokens,
 
   HipBuffer<float> d_q(q_count);
   HipBuffer<float> d_gate(q_count);
-  HipBuffer<__half> d_k(kv_count);
-  HipBuffer<__half> d_v(kv_count);
+  HipBuffer<q::KvElem> d_k(q::KvElems(kv_count));
+  HipBuffer<q::KvElem> d_v(q::KvElems(kv_count));
   HipBuffer<std::uint32_t> d_mask(mask.size());
   HipBuffer<std::uint32_t> d_pos(1);
   HipBuffer<float> d_out(q_count);
   Upload(&d_q, qv);
   Upload(&d_gate, gate);
-  Upload(&d_k, kh);
-  Upload(&d_v, vh);
+  Upload(&d_k, gufo::test::EncodeKv(kh));
+  Upload(&d_v, gufo::test::EncodeKv(vh));
   Upload(&d_mask, mask);
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
   std::cout << "structured " << name << " ratio=" << ratio << " n=" << n_tokens
@@ -957,6 +989,8 @@ void CheckRankSlices(std::uint32_t n_tokens, std::uint32_t start_pos,
       vh[i] = __float2half(vf[i]);
     });
   }
+  gufo::test::RoundToKv(kh);
+  gufo::test::RoundToKv(vh);
   std::vector<std::uint32_t> mask(std::size_t(n_tokens) * mask_words);
   std::uint32_t state = seed ^ 0x77777777U;
   for (std::uint32_t& word : mask) {
@@ -966,12 +1000,12 @@ void CheckRankSlices(std::uint32_t n_tokens, std::uint32_t start_pos,
     }
   }
   HipBuffer<float> d_q(q_count), d_gate(q_count), d_full(q_count);
-  HipBuffer<__half> d_k(kv_count), d_v(kv_count);
+  HipBuffer<q::KvElem> d_k(q::KvElems(kv_count)), d_v(q::KvElems(kv_count));
   HipBuffer<std::uint32_t> d_mask(mask.size());
   Upload(&d_q, qv);
   Upload(&d_gate, gate);
-  Upload(&d_k, kh);
-  Upload(&d_v, vh);
+  Upload(&d_k, gufo::test::EncodeKv(kh));
+  Upload(&d_v, gufo::test::EncodeKv(vh));
   Upload(&d_mask, mask);
   const std::uint32_t* mask_ptr = masked ? d_mask.get() : nullptr;
   if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
@@ -998,11 +1032,12 @@ void CheckRankSlices(std::uint32_t n_tokens, std::uint32_t start_pos,
                   rv.begin() + t * kDim);
     }
     HipBuffer<float> d_rq(rq.size()), d_rgate(rq.size()), d_out(rq.size());
-    HipBuffer<__half> d_rk(rk.size()), d_rv(rv.size());
+    HipBuffer<q::KvElem> d_rk(q::KvElems(rk.size())),
+        d_rv(q::KvElems(rv.size()));
     Upload(&d_rq, rq);
     Upload(&d_rgate, rgate);
-    Upload(&d_rk, rk);
-    Upload(&d_rv, rv);
+    Upload(&d_rk, gufo::test::EncodeKv(rk));
+    Upload(&d_rv, gufo::test::EncodeKv(rv));
     if (!q::WmmaCausalAttention(d_rq.get(), d_rgate.get(), d_rk.get(),
                                 d_rv.get(), mask_ptr, mask_words, d_out.get(),
                                 n_tokens, start_pos, kHeads / kKvHeads, 1, kDim,
@@ -1050,6 +1085,8 @@ void CheckLists(std::uint32_t n_tokens, std::uint32_t start_pos,
       vh[i] = __float2half(vf[i]);
     });
   }
+  gufo::test::RoundToKv(kh);
+  gufo::test::RoundToKv(vh);
   std::vector<std::uint32_t> mask(static_cast<std::size_t>(n_tokens) *
                                   mask_words);
   std::uint32_t state = seed ^ 0x77777777U;
@@ -1078,8 +1115,8 @@ void CheckLists(std::uint32_t n_tokens, std::uint32_t start_pos,
 
   HipBuffer<float> d_q(q_count);
   HipBuffer<float> d_gate(q_count);
-  HipBuffer<__half> d_k(kv_count);
-  HipBuffer<__half> d_v(kv_count);
+  HipBuffer<q::KvElem> d_k(q::KvElems(kv_count));
+  HipBuffer<q::KvElem> d_v(q::KvElems(kv_count));
   HipBuffer<std::uint32_t> d_mask(mask.size());
   HipBuffer<std::uint32_t> d_pos(1);
   HipBuffer<std::uint32_t> d_lists(static_cast<std::size_t>(n_tokens) *
@@ -1087,8 +1124,8 @@ void CheckLists(std::uint32_t n_tokens, std::uint32_t start_pos,
   HipBuffer<std::uint32_t> d_counts(n_tokens);
   Upload(&d_q, qv);
   Upload(&d_gate, gate);
-  Upload(&d_k, kh);
-  Upload(&d_v, vh);
+  Upload(&d_k, gufo::test::EncodeKv(kh));
+  Upload(&d_v, gufo::test::EncodeKv(vh));
   Upload(&d_mask, mask);
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
   std::cout << "lists " << heads << "/" << kv_heads << " n=" << n_tokens
@@ -1173,6 +1210,8 @@ void CheckPositionPastMask() {
       vh[i] = __float2half(vf[i]);
     });
   }
+  gufo::test::RoundToKv(kh);
+  gufo::test::RoundToKv(vh);
   // Every fourth block of the row is selected. Past the row, the narrow
   // mask is followed by guard words that would select every block; the
   // wide mask selects none of them.
@@ -1181,16 +1220,16 @@ void CheckPositionPastMask() {
   for (std::uint32_t w = 0; w < mask_words; ++w)
     narrow[w] = wide[w] = 0x11111111U;
   HipBuffer<float> d_q(kQWidth);
-  HipBuffer<__half> d_k(kv_count);
-  HipBuffer<__half> d_v(kv_count);
+  HipBuffer<q::KvElem> d_k(q::KvElems(kv_count));
+  HipBuffer<q::KvElem> d_v(q::KvElems(kv_count));
   HipBuffer<std::uint32_t> d_narrow(narrow.size());
   HipBuffer<std::uint32_t> d_wide(wide.size());
   HipBuffer<std::uint32_t> d_pos(1);
   HipBuffer<std::uint32_t> d_lists(kBudget);
   HipBuffer<std::uint32_t> d_counts(1);
   Upload(&d_q, qv);
-  Upload(&d_k, kh);
-  Upload(&d_v, vh);
+  Upload(&d_k, gufo::test::EncodeKv(kh));
+  Upload(&d_v, gufo::test::EncodeKv(vh));
   Upload(&d_narrow, narrow);
   Upload(&d_wide, wide);
   Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
@@ -1252,10 +1291,12 @@ void CheckBudgetRows(std::uint32_t seed) {
       vh[i] = __float2half(vf[i]);
     });
   }
-  HipBuffer<__half> d_k(kv_count);
-  HipBuffer<__half> d_v(kv_count);
-  Upload(&d_k, kh);
-  Upload(&d_v, vh);
+  gufo::test::RoundToKv(kh);
+  gufo::test::RoundToKv(vh);
+  HipBuffer<q::KvElem> d_k(q::KvElems(kv_count));
+  HipBuffer<q::KvElem> d_v(q::KvElems(kv_count));
+  Upload(&d_k, gufo::test::EncodeKv(kh));
+  Upload(&d_v, gufo::test::EncodeKv(vh));
   const std::size_t q_count = std::size_t{kChain} * kQWidth;
   HipBuffer<float> d_q(q_count);
   HipBuffer<std::uint32_t> d_mask(std::size_t{kChain} * mask_words);
@@ -1331,8 +1372,8 @@ void CheckBudgetRows(std::uint32_t seed) {
 void CheckChunks(std::uint32_t n, std::uint32_t split) {
   const std::size_t count = std::size_t(n) * kQWidth;
   HipBuffer<float> queries(count), gates(count), full(count), chunked(count);
-  HipBuffer<__half> keys(std::size_t(n) * kKvWidth),
-      values(std::size_t(n) * kKvWidth);
+  HipBuffer<q::KvElem> keys(q::KvElems(std::size_t(n) * kKvWidth)),
+      values(q::KvElems(std::size_t(n) * kKvWidth));
   Upload(&queries, MakeValues(count, 412, 4.0F));
   Upload(&gates, MakeValues(count, 721, 3.0F));
   for (auto* destination : {&keys, &values}) {
@@ -1341,7 +1382,8 @@ void CheckChunks(std::uint32_t n, std::uint32_t split) {
     std::vector<__half> half(f.size());
     std::transform(f.begin(), f.end(), half.begin(),
                    [](float x) { return __float2half(x); });
-    Upload(destination, half);
+    gufo::test::RoundToKv(half);
+    Upload(destination, gufo::test::EncodeKv(half));
   }
   const auto run = [&](std::uint32_t start, std::uint32_t rows, float* out) {
     const auto offset = std::size_t(start) * kQWidth;
@@ -1375,7 +1417,7 @@ void CheckChunks(std::uint32_t n, std::uint32_t split) {
 
 void CheckWmmaLiveExtent() {
   HipBuffer<float> qv(kQWidth), gate(kQWidth), out(kQWidth);
-  HipBuffer<__half> k(kKvWidth), v(kKvWidth);
+  HipBuffer<q::KvElem> k(q::KvElems(kKvWidth)), v(q::KvElems(kKvWidth));
   HipBuffer<std::uint32_t> mask(3200);
   // Both cases are refused before any launch, so the small buffers are safe.
   const auto accepts = [&](std::uint32_t n, std::uint32_t start,

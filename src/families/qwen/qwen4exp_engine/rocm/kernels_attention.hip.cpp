@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_codec.hip.hpp"
 
 // qwen4exp kernels: q/gate unpacking, RoPE, KV stores, indexer key pooling,
 // selection compaction, and full attention (WMMA); block selection is in
@@ -40,7 +41,7 @@ __global__ void PrepareAttentionKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
     float* __restrict__ q, float* __restrict__ gate,
-    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    KvElem* __restrict__ k_cache, KvElem* __restrict__ v_cache,
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
     std::uint32_t rotary, const std::uint32_t* start_pos, float theta,
     float eps, const qwen::vision::DeviceRope* rope,
@@ -118,8 +119,8 @@ __global__ void PrepareAttentionKernel(
         gate[std::size_t(t) * width + head * d + tid] =
             row[head * 2 * d + d + tid];
       else
-        v_cache[std::size_t(pos) * kv_width + head * d + tid] =
-            __float2half(row[2 * width + kv_width + head * d + tid]);
+        StoreKvLane(v_cache + KvElems(std::size_t(pos) * kv_width + head * d),
+                    tid, row[2 * width + kv_width + head * d + tid]);
     }
   }
   __syncthreads();
@@ -150,18 +151,18 @@ __global__ void PrepareAttentionKernel(
         q[std::size_t(t) * width + head * d + tid] = lo;
         q[std::size_t(t) * width + head * d + tid + half] = hi;
       } else {
-        k_cache[std::size_t(pos) * kv_width + head * d + tid] =
-            __float2half(lo);
-        k_cache[std::size_t(pos) * kv_width + head * d + tid + half] =
-            __float2half(hi);
+        KvElem* keys =
+            k_cache + KvElems(std::size_t(pos) * kv_width + head * d);
+        StoreKvLane(keys, tid, lo);
+        StoreKvLane(keys, tid + half, hi);
       }
     }
     if (tid >= rotary && tid < d) {
       if (query)
         q[std::size_t(t) * width + head * d + tid] = norm[j][tid];
       else
-        k_cache[std::size_t(pos) * kv_width + head * d + tid] =
-            __float2half(norm[j][tid]);
+        StoreKvLane(k_cache + KvElems(std::size_t(pos) * kv_width + head * d),
+                    tid, norm[j][tid]);
     }
   }
 }
@@ -204,13 +205,16 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
   }
 }
 
-__global__ void StoreKvKernel(const float* src, __half* cache,
+__global__ void StoreKvKernel(const float* src, KvElem* cache,
                               std::uint32_t row_dim,
                               const std::uint32_t* start_pos) {
   const std::uint32_t t = blockIdx.x;
   for (std::uint32_t i = threadIdx.x; i < row_dim; i += blockDim.x) {
-    cache[static_cast<std::size_t>(*start_pos + t) * row_dim + i] =
-        __float2half(src[static_cast<std::size_t>(t) * row_dim + i]);
+    const std::size_t head = i / kKvHeadDim * kKvHeadDim;
+    StoreKvLane(
+        cache +
+            KvElems(static_cast<std::size_t>(*start_pos + t) * row_dim + head),
+        i - head, src[static_cast<std::size_t>(t) * row_dim + i]);
   }
 }
 
@@ -371,7 +375,7 @@ __global__ void CompactSelectionKernel(
 /// round differently alone and in a chain that crosses the budget.
 template<std::uint32_t kGroup, bool kRows = false, bool kDirectGate = false>
 __global__ void AttentionKernel(
-    const float* q, const __half* k_cache, const __half* v_cache,
+    const float* q, const KvElem* k_cache, const KvElem* v_cache,
     const std::uint32_t* mask, std::uint32_t mask_words, float* out,
     float* partials, const std::uint32_t* start_pos, std::uint32_t heads,
     std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
@@ -437,9 +441,10 @@ __global__ void AttentionKernel(
   // Every wave accumulates its own 32 keys of each tile into a partial
   // context row (eight dims per lane); the partials are summed at the end.
   float acc[kGroup][8] = {};
-  const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * d;
-  const __half* k_head = k_cache + kvh * d;
-  const __half* v_head = v_cache + kvh * d;
+  const std::size_t kv_stride =
+      KvElems(static_cast<std::size_t>(kv_heads) * d);
+  const KvElem* k_head = k_cache + KvElems(std::size_t(kvh) * d);
+  const KvElem* v_head = v_cache + KvElems(std::size_t(kvh) * d);
 
   // Rows are read eight contiguous halves per lane, one 16-byte load, so a
   // wave reads a whole 256-wide row at once. A wave issues the rows of
@@ -448,8 +453,8 @@ __global__ void AttentionKernel(
   // the last key's row and are never used; a batch with no key at all is
   // skipped (returns false).
   constexpr std::uint32_t kBatch = 8;
-  const auto load_batch = [&](const __half* head, std::uint32_t base,
-                              uint4* rows) {
+  const auto load_batch = [&](const KvElem* head, std::uint32_t base,
+                              KvRow8* rows) {
     bool any = false;
 #pragma unroll
     for (std::uint32_t b = 0; b < kBatch; ++b) {
@@ -461,19 +466,10 @@ __global__ void AttentionKernel(
 #pragma unroll
     for (std::uint32_t b = 0; b < kBatch; ++b) {
       const std::uint32_t j = min(keys[base + b], n_kv - 1);
-      rows[b] = *reinterpret_cast<const uint4*>(
-          head + (static_cast<std::size_t>(j) * kv_stride) + (lane * 8));
+      rows[b] =
+          LoadKv8(head + (static_cast<std::size_t>(j) * kv_stride), lane * 8);
     }
     return true;
-  };
-  const auto unpack8 = [](const uint4& packed, float* out8) {
-    const auto* h2 = reinterpret_cast<const __half2*>(&packed);
-#pragma unroll
-    for (std::uint32_t j = 0; j < 4; ++j) {
-      const float2 f = __half22float2(h2[j]);
-      out8[2 * j] = f.x;
-      out8[2 * j + 1] = f.y;
-    }
   };
 
   // One tile: lane i holds key position keys[i] (n_kv marks an empty lane).
@@ -547,7 +543,7 @@ __global__ void AttentionKernel(
     for (std::uint32_t g = 0; g < kGroup; ++g)
       s_mine[g] = -INFINITY;
     for (std::uint32_t k0 = 0; k0 < 32; k0 += kBatch) {
-      uint4 rows[kBatch];
+      KvRow8 rows[kBatch];
       if (!load_batch(k_head, (wave * 32) + k0, rows)) {
         continue;
       }
@@ -555,7 +551,7 @@ __global__ void AttentionKernel(
       for (std::uint32_t b = 0; b < kBatch; ++b) {
         const std::uint32_t j = keys[(wave * 32) + k0 + b];
         float kv[8];
-        unpack8(rows[b], kv);
+        UnpackKv8(rows[b], kv);
 #pragma unroll
         for (std::uint32_t g = 0; g < kGroup; ++g) {
           // The lane's eight products in the order fast-math has always
@@ -603,14 +599,14 @@ __global__ void AttentionKernel(
     }
     __syncthreads();
     for (std::uint32_t k0 = 0; k0 < 32; k0 += kBatch) {
-      uint4 rows[kBatch];
+      KvRow8 rows[kBatch];
       if (!load_batch(v_head, (wave * 32) + k0, rows)) {
         continue;
       }
 #pragma unroll
       for (std::uint32_t b = 0; b < kBatch; ++b) {
         float vv[8];
-        unpack8(rows[b], vv);
+        UnpackKv8(rows[b], vv);
 #pragma unroll
         for (std::uint32_t g = 0; g < kGroup; ++g) {
           const float w = p[g][(wave * 32) + k0 + b];
@@ -884,7 +880,7 @@ template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
          std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
+    const KvElem* __restrict__ k_cache, const KvElem* __restrict__ v_cache,
     const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
     std::uint32_t first_query_group = 0) {
@@ -1306,22 +1302,22 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t v_key = lane % kKeys;
   const std::uint32_t v_slice = (tid / kKeys) * (kVRegs * 8);
   const auto* v_base =
-      v_cache + (static_cast<std::size_t>(kv_head) * kHeadDim) + v_slice;
-  const auto* k_base = k_cache + (static_cast<std::size_t>(kv_head) * kHeadDim);
+      v_cache + KvElems(static_cast<std::size_t>(kv_head) * kHeadDim);
+  const auto* k_base = k_cache + KvElems(static_cast<std::size_t>(kv_head) * kHeadDim);
 
-  const auto load_v = [&](const Tile& tile, uint4* dst) {
+  const auto load_v = [&](const Tile& tile, KvRow8* dst) {
     const std::uint32_t key_position = tile_key(tile, v_key);
     const bool live = key_position < context_end;
     const auto* src =
-        v_base + (static_cast<std::size_t>(live ? key_position : 0) * kKvWidth);
+        v_base +
+        KvElems(static_cast<std::size_t>(live ? key_position : 0) * kKvWidth);
 #pragma unroll
     for (std::uint32_t j = 0; j < kVRegs; ++j) {
-      dst[j] = live ? *reinterpret_cast<const uint4*>(src + (j * 8))
-                    : make_uint4(0u, 0u, 0u, 0u);
+      dst[j] = live ? LoadKv8(src, v_slice + (j * 8)) : ZeroKv8();
     }
   };
   // Coalesced: a wave reads one key row's 512 contiguous bytes.
-  const auto load_k = [&](const Tile& tile, uint4* dst) {
+  const auto load_k = [&](const Tile& tile, KvRow8* dst) {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
@@ -1329,24 +1325,25 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
       const bool live = key_position < context_end;
       dst[n] =
-          live ? *reinterpret_cast<const uint4*>(
-                     k_base +
-                     (static_cast<std::size_t>(key_position) * kKvWidth) + d8)
-               : make_uint4(0u, 0u, 0u, 0u);
+          live ? LoadKv8(k_base + KvElems(static_cast<std::size_t>(
+                                              key_position) *
+                                          kKvWidth),
+                         d8)
+               : ZeroKv8();
     }
   };
 
-  const auto stage_k = [&](const uint4* regs) {
+  const auto stage_k = [&](const KvRow8* regs) {
 #pragma unroll
     for (std::uint32_t n = 0; n < kKRegs; ++n) {
       const std::uint32_t idx = tid + (n * 256);
       const std::uint32_t key_row = idx / (kHeadDim / 8);
       const std::uint32_t d8 = (idx % (kHeadDim / 8)) * 8;
       *reinterpret_cast<uint4*>(&k_lds[(key_row * kWmmaKStride) + d8]) =
-          regs[n];
+          KvHalves8(regs[n]);
     }
   };
-  const auto stage_v = [&](const uint4* regs) {
+  const auto stage_v = [&](const KvRow8* regs) {
     // Neighbouring lanes hold neighbouring keys of the same dims. Swapping
     // one half with the partner lets each lane store a key pair of one dim
     // as a word: the even lane the even dim, the odd lane the odd dim.
@@ -1357,8 +1354,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         vt_row(v_slice) + (odd ? kKeys : 0u) + (v_key & ~1u);
 #pragma unroll
     for (std::uint32_t j = 0; j < kVRegs; ++j) {
-      const std::uint32_t words[4] = {regs[j].x, regs[j].y, regs[j].z,
-                                      regs[j].w};
+      const uint4 halves = KvHalves8(regs[j]);
+      const std::uint32_t words[4] = {halves.x, halves.y, halves.z, halves.w};
 #pragma unroll
       for (std::uint32_t w = 0; w < 4; ++w) {
         const std::uint32_t own = words[w];
@@ -1602,8 +1599,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   std::uint32_t step = 1;
   if (tid < kRowBlocks)
     rescaled_at[tid] = 0;
-  uint4 k_regs[kKRegs] = {};
-  uint4 v_regs[kVRegs] = {};
+  KvRow8 k_regs[kKRegs] = {};
+  KvRow8 v_regs[kVRegs] = {};
   Tile cur;     // tile j: P in p_lds, V in v_lds
   Tile next;    // tile j + 1: K in k_lds
   Tile k_tile;  // tile j + 2: K in k_regs
@@ -1712,7 +1709,7 @@ void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
 
 bool PrepareAttention(const float* packed, std::uint32_t stride,
                       const float* q_gamma, const float* k_gamma, float* q,
-                      float* gate, __half* k_cache, __half* v_cache,
+                      float* gate, KvElem* k_cache, KvElem* v_cache,
                       std::uint32_t n_tokens, std::uint32_t heads,
                       std::uint32_t kv_heads, std::uint32_t d,
                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
@@ -1724,6 +1721,9 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
     return false;
   }
+  // A wave writes whole 8-bit blocks: rotary halves must hold whole blocks.
+  if (kKvQ8 && (d != kKvHeadDim || rotary_dim % 64 != 0))
+    return false;
   if (n_tokens == 0)
     return true;
   if (keys.ring) {
@@ -1793,7 +1793,7 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
                        yarn, AttentionBatchTable{});
 }
 
-void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
+void StoreKv(const float* src, KvElem* cache, std::uint32_t n_tokens,
              std::uint32_t row_dim, const std::uint32_t* start_pos,
              hipStream_t stream) {
   hipLaunchKernelGGL(StoreKvKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
@@ -1856,7 +1856,7 @@ void RerotateKeys(const __half* source, __half* destination,
                        rotary, pos_stride, theta, rope, from, to);
 }
 
-void Attention(const float* q, const __half* k_cache, const __half* v_cache,
+void Attention(const float* q, const KvElem* k_cache, const KvElem* v_cache,
                const std::uint32_t* mask, std::uint32_t mask_words, float* out,
                float* partials, std::uint32_t splits, std::uint32_t n_tokens,
                const std::uint32_t* start_pos, std::uint32_t heads,
@@ -1932,8 +1932,8 @@ std::uint32_t WmmaCausalAttentionContextLimit(std::uint32_t heads,
 
 template<std::uint32_t kQueryHeads, std::uint32_t kKvHeads = kWmmaKvHeads>
 static void LaunchWmmaCausalAttention(
-    const float* q, const float* gate, const __half* k_cache,
-    const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
+    const float* q, const float* gate, const KvElem* k_cache,
+    const KvElem* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
     float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
     hipStream_t stream, bool last_only) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
@@ -1963,7 +1963,7 @@ static void LaunchWmmaCausalAttention(
 }
 
 bool WmmaCausalAttention(const float* q, const float* gate,
-                         const __half* k_cache, const __half* v_cache,
+                         const KvElem* k_cache, const KvElem* v_cache,
                          const std::uint32_t* mask, std::uint32_t mask_words,
                          float* out, std::uint32_t n_tokens,
                          std::uint32_t start_pos, std::uint32_t heads,
@@ -2012,6 +2012,9 @@ bool PrepareAttentionBatch(const float* packed, std::uint32_t stride,
       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d) {
     return false;
   }
+  // A wave writes whole 8-bit blocks: rotary halves must hold whole blocks.
+  if (kKvQ8 && (d != kKvHeadDim || rotary_dim % 64 != 0))
+    return false;
   if (n_rows == 0)
     return true;
   hipLaunchKernelGGL((PrepareAttentionKernel<1, false, true>),

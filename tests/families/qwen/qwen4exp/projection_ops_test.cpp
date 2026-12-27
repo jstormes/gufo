@@ -308,8 +308,8 @@ void CheckAttentionProjection(
   if (!q::PrepareAttention(projected, rows, device_gamma, device_gamma + 256,
                            static_cast<float*>(expected[0]) + 8,
                            static_cast<float*>(expected[1]) + 8,
-                           static_cast<__half*>(expected[2]) + 8,
-                           static_cast<__half*>(expected[3]) + 8, batch, heads,
+                           static_cast<q::KvElem*>(expected[2]) + 8,
+                           static_cast<q::KvElem*>(expected[3]) + 8, batch, heads,
                            kv_heads, 256, 64, position, 1e7F, 1e-6F, nullptr,
                            nullptr, false, yarn))
     throw std::runtime_error("attention preparation rejected the model shape");
@@ -328,8 +328,8 @@ void CheckAttentionProjection(
   if (!q::AttentionF16Gemm(weights, input, device_gamma, device_gamma + 256,
                            static_cast<float*>(actual[0]) + 8,
                            static_cast<float*>(actual[1]) + 8,
-                           static_cast<__half*>(actual[2]) + 8,
-                           static_cast<__half*>(actual[3]) + 8, batch, position,
+                           static_cast<q::KvElem*>(actual[2]) + 8,
+                           static_cast<q::KvElem*>(actual[3]) + 8, batch, position,
                            1e7F, 1e-6F, heads, 2560, stream, vision.rope(),
                            yarn, kv_heads))
     throw std::runtime_error("attention fusion rejected the model shape");
@@ -361,8 +361,8 @@ void CheckAttentionProjection(
   if (q::AttentionF16Gemm(weights, input, device_gamma, device_gamma + 256,
                           static_cast<float*>(actual[0]) + 8,
                           static_cast<float*>(actual[1]) + 8,
-                          static_cast<__half*>(actual[2]) + 8,
-                          static_cast<__half*>(actual[3]) + 8, 0, position,
+                          static_cast<q::KvElem*>(actual[2]) + 8,
+                          static_cast<q::KvElem*>(actual[3]) + 8, 0, position,
                           1e7F, 1e-6F, heads, 2560, nullptr, nullptr, yarn,
                           kv_heads))
     throw std::runtime_error("attention fusion accepted an empty batch");

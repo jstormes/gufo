@@ -989,6 +989,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // context and takes the smallest whole factor covering its positions past
   // it, up to the configured one (SetYarnFactor re-rotates its cached keys).
   if (c.rope_scaling.Enabled()) {
+    if (kKvQ8) {
+      AssignError(error_msg,
+                  "8-bit K/V caches do not support dynamic YaRN contexts");
+      return nullptr;
+    }
     e->dynamic_yarn_ = true;
     e->yarn_max_ = c.rope_scaling;
     e->yarn_ = YarnRope{};  // every session starts unscaled
@@ -1508,8 +1513,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = state.data<float>(ids.state);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache = state.data<__half>(ids.k);
-      at.v_cache = state.data<__half>(ids.v);
+      at.k_cache = state.data<KvElem>(ids.k);
+      at.v_cache = state.data<KvElem>(ids.v);
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
       s->kv_regions_.push_back(state.region(ids.k));
@@ -1526,8 +1531,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
-    s->mtp_.k_cache = state.data<__half>(ids.k);
-    s->mtp_.v_cache = state.data<__half>(ids.v);
+    s->mtp_.k_cache = state.data<KvElem>(ids.k);
+    s->mtp_.v_cache = state.data<KvElem>(ids.v);
     s->mtp_.index_k = state.data<float>(ids.index_k);
     s->mtp_.block_k = state.data<__half>(ids.block_k);
     s->mtp_.h = state.data<float>(layout.mtp_h);
@@ -2005,7 +2010,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const MixerHeads& heads = model_->trunk_heads();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = heads.AttentionKvDim() * sizeof(__half);
+  const std::size_t kv_row = KvBytes(heads.AttentionKvDim());
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -2061,7 +2066,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
     layout.mtp =
-        attention(model_->draft_heads().AttentionKvDim() * sizeof(__half));
+        attention(KvBytes(model_->draft_heads().AttentionKvDim()));
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows = state.Fixed(
@@ -2225,7 +2230,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   // forward, which this precedes.
   for (auto& a : s.attention_) {
     if (a.k_cache != nullptr && s.position_ != 0)
-      RerotateKeys(a.k_cache, a.k_cache, 0, s.position_,
+      RerotateKeys(KvHalves(a.k_cache), KvHalves(a.k_cache), 0, s.position_,
                    model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                    c.rope_theta, a.rope, from, to, stream_);
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
@@ -2235,7 +2240,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   }
   const auto* mtp_rope = s.vision_input_.rope();
   if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0)
-    RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
+    RerotateKeys(KvHalves(s.mtp_.k_cache), KvHalves(s.mtp_.k_cache), 0, s.mtp_.position,
                  model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
                  c.rope_theta, mtp_rope, from, to, stream_);
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)

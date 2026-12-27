@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "tests/families/qwen/qwen4exp/kv_test_codec.hpp"
 
 namespace {
 
@@ -136,8 +137,10 @@ int main(int argc, char** argv) try {
             __float2half(static_cast<float>(Next(&s) % 2001) / 1000.0F - 1.0F);
       }
     }
-    __half* d_k = Upload(kh);
-    __half* d_v = Upload(vh);
+    gufo::test::RoundToKv(kh);
+    auto* d_k = Upload(gufo::test::EncodeKv(kh));
+    gufo::test::RoundToKv(vh);
+    auto* d_v = Upload(gufo::test::EncodeKv(vh));
     // Sixteen-query groups share a base selection; each query swaps a fifth
     // of it, so four packed queries select a union of roughly 1.6x 512.
     const std::uint32_t blocks = (n_kv + kRatio - 1) / kRatio;

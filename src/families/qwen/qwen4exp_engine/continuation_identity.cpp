@@ -1,3 +1,4 @@
+#include "src/families/qwen/qwen4exp_engine/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_identity.hpp"
 
 #include <algorithm>
@@ -53,7 +54,7 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
            << "tokenizer=embedded-in-artifact\n"
            << "chat_template=" << tags.chat_template << '\n'
            << "chat_template_reference_sha256=" << template_sha256 << '\n'
-           << "state_abi=" << traits.state_abi() << '\n'
+           << "state_abi=" << traits.state_abi() << (kKvQ8 ? "+kvq8" : "") << '\n'
            << "payload_layout=qfn-rocm-session-snapshot-v"
            << Session::kSnapshotPayloadVersion << '\n'
            << "context_tokens=" << max_context << '\n'

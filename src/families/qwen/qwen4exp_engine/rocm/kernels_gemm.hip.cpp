@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kv_codec.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_regw_launch.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_ssm_boundary.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_tile_order.hip.hpp"
@@ -610,8 +611,8 @@ struct AttentionProjectionOutput {
   const float* k_gamma;
   float* query;
   float* gate;
-  __half* keys;
-  __half* values;
+  KvElem* keys;
+  KvElem* values;
   const std::uint32_t* position;
   float theta;
   float eps;
@@ -1113,12 +1114,17 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             else if (gate)
               attention.gate[tok * width + head * dim + col] = v[c];
             else if (key)
-              attention.keys[std::size_t(*attention.position + tok) * kvwidth +
-                             head * dim + col] = __float2half_rn(v[c]);
+              StoreKvLane(
+                  attention.keys +
+                      KvElems(std::size_t(*attention.position + tok) * kvwidth +
+                              head * dim),
+                  col, v[c]);
             else
-              attention
-                  .values[std::size_t(*attention.position + tok) * kvwidth +
-                          head * dim + col] = __float2half_rn(v[c]);
+              StoreKvLane(
+                  attention.values +
+                      KvElems(std::size_t(*attention.position + tok) * kvwidth +
+                              head * dim),
+                  col, v[c]);
           }
         }
       }
@@ -1399,8 +1405,8 @@ bool WithDenseWeights(DenseWeights weights_format, Launch&& launch) {
 template<int kW>
 bool AttentionF16GemmImpl(
     const void* weights, const __half* input, const float* q_gamma,
-    const float* k_gamma, float* query, float* gate, __half* keys,
-    __half* values, std::uint32_t n_tokens, const std::uint32_t* position,
+    const float* k_gamma, float* query, float* gate, KvElem* keys,
+    KvElem* values, std::uint32_t n_tokens, const std::uint32_t* position,
     float theta, float eps, std::uint32_t heads, std::uint32_t hidden,
     hipStream_t stream, const qwen::vision::DeviceRope* rope,
     const YarnRope& yarn, std::uint32_t kv_heads, std::size_t input_stride) {
@@ -1462,7 +1468,7 @@ bool AttentionF16GemmImpl(
 
 bool AttentionF16Gemm(const void* weights, const __half* input,
                       const float* q_gamma, const float* k_gamma, float* query,
-                      float* gate, __half* keys, __half* values,
+                      float* gate, KvElem* keys, KvElem* values,
                       std::uint32_t n_tokens, const std::uint32_t* position,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
@@ -1478,7 +1484,7 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
-                      __half* keys, __half* values, std::uint32_t n_tokens,
+                      KvElem* keys, KvElem* values, std::uint32_t n_tokens,
                       const std::uint32_t* position, float theta, float eps,
                       std::uint32_t heads, std::uint32_t hidden,
                       hipStream_t stream, const qwen::vision::DeviceRope* rope,
