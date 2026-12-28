@@ -31,6 +31,7 @@
 #include "src/families/qwen/qwen4exp_engine/continuation_identity.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
 #include "src/families/qwen/qwen4exp_engine/image_context.hpp"
+#include "src/families/qwen/qwen4exp_engine/image_limit.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
@@ -173,6 +174,15 @@ TextPreparedPrompt PrepareQwenPrompt(
   if (!encoder)
     throw std::invalid_argument(
         "image input requires a matching --mmproj BF16 sidecar");
+  std::uint64_t image_tokens = 0;
+  for (const auto& image : prompt->images)
+    image_tokens += std::uint64_t{image.grid.height} * image.grid.width;
+  if (const auto limit = models::qwen4exp::MaxImageTokens(max_context);
+      image_tokens > limit)
+    throw std::invalid_argument(
+        "the conversation's images take " + std::to_string(image_tokens) +
+        " tokens; this server allows " + std::to_string(limit) +
+        ". Send fewer or smaller images");
   auto tokens = prompt->tokens;
   return {std::move(tokens), std::make_shared<QwenImageContext>(prompt),
           cache_prefix, shared_prefix};

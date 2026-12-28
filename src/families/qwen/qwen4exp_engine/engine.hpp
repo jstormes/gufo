@@ -287,6 +287,7 @@ private:
   struct ExecutorSetup;
   [[nodiscard]] ExecutorSetup SetUpExecutor() const;
   /// Bytes the images of one session may take; zero without an encoder.
+  /// Embeddings are bounded by MaxImageTokens, rope positions by the context.
   [[nodiscard]] std::size_t VisionStateBytes(
       std::uint32_t context) const noexcept;
   /// Reports the memory this load will hold (ext::AnnounceNeed), counted on

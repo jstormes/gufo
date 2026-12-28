@@ -17,6 +17,7 @@
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
+#include "src/families/qwen/qwen4exp_engine/image_limit.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
@@ -571,9 +572,9 @@ std::size_t Model::ResidentBytes() const noexcept {
 
 std::size_t Model::VisionStateBytes(std::uint32_t context) const noexcept {
   return vision_
-             ? std::size_t{context} * (config().hidden_size * sizeof(float) +
-                                       3 * sizeof(std::int32_t)) +
-                   64
+             ? std::size_t{MaxImageTokens(context)} * config().hidden_size *
+                       sizeof(float) +
+                   std::size_t{context} * 3 * sizeof(std::int32_t) + 64
              : 0;
 }
 

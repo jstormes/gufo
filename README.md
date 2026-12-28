@@ -13,6 +13,10 @@
 > - **Experimental:** `-DGUFO_QWEN4_KV_Q8=ON` stores the Qwen4 attention cache as
 >   8-bit blocks instead of F16, about 47% smaller. Off by default. It refuses
 >   contexts that need dynamic YaRN.
+> - **Experimental:** `-DGUFO_QWEN4_IMAGE_TOKENS=32768` limits the image tokens one
+>   Qwen4 conversation may hold, so each session reserves about 260 MiB for images
+>   instead of 2 GiB at a 256K context. Requests above the limit get an HTTP 400.
+>   The default, 0, allows a whole context of images.
 > - **Known:** `gufo diagnose` still reports this GPU as unsupported; the server
 >   runs anyway.
 > - Please don't report problems with this branch to the upstream project.
